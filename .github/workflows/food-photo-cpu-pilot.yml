@@ -1,0 +1,92 @@
+name: Food photo CPU research pilot
+on:
+  push:
+    branches: [research/food-photo-cpu-pilot-20261201]
+    paths: ['.github/workflows/food-photo-cpu-pilot.yml']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Install research dependencies
+        run: python -m pip install --disable-pip-version-check numpy==2.2.6 pillow==11.3.0 pyarrow==20.0.0 onnxruntime==1.22.1 huggingface-hub==0.33.4
+      - name: Run actual image inference on CPU
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          OMP_NUM_THREADS: '2'
+        run: |
+          python - <<'PY'
+          import hashlib, io, json, random, time
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import pyarrow.parquet as pq
+          from PIL import Image, ImageOps
+          from huggingface_hub import hf_hub_download, HfApi
+          repo = 'onnx-community/swin-finetuned-food101-ONNX'
+          rev = 'e5e50bfc6425aa546f3b4421ca8bd79d0dd610b8'
+          expected = 'a80994b195389eb16c6bfd65e55841e888bb09886e86dce0957e124ad44c64a8'
+          model = hf_hub_download(repo, 'onnx/model_quantized.onnx', revision=rev)
+          with open(model, 'rb') as f:
+              assert hashlib.file_digest(f, 'sha256').hexdigest() == expected
+          cfg = json.loads(Path(hf_hub_download(repo, 'config.json', revision=rev)).read_text())
+          pre = json.loads(Path(hf_hub_download(repo, 'preprocessor_config.json', revision=rev)).read_text())
+          assert pre['size'] == {'height':224,'width':224} and pre['resample'] == 3
+          assert len(cfg['id2label']) == 101
+          source = 'ethz/food101'
+          data_rev = HfApi().dataset_info(source).sha
+          assert data_rev
+          # Scientific research only. No images, weights or private data are published.
+          shard = 'data/validation-00000-of-00003.parquet'
+          path = hf_hub_download(source, shard, repo_type='dataset', revision=data_rev)
+          parquet = pq.ParquetFile(path)
+          features = json.loads(parquet.schema_arrow.metadata[b'huggingface'])['info']['features']
+          names = features['label']['names']
+          assert set(names) == set(cfg['id2label'].values()) and len(names) == 101
+          chosen = set(random.Random(20261201).sample(range(parquet.metadata.num_rows), 48))
+          print('PILOT_MANIFEST',json.dumps({'dataset':source,'revision':data_rev,'shard':shard,'indices':sorted(chosen),'model_revision':rev,'model_sha256':expected}),flush=True)
+          opts=ort.SessionOptions()
+          opts.intra_op_num_threads=2
+          opts.inter_op_num_threads=1
+          session=ort.InferenceSession(model, sess_options=opts, providers=['CPUExecutionProvider'])
+          input_name=session.get_inputs()[0].name
+          output_name=next(x.name for x in session.get_outputs() if x.name=='logits')
+          mean=np.array(pre['image_mean'], dtype=np.float32)
+          std=np.array(pre['image_std'], dtype=np.float32)
+          results=[]
+          offset=0
+          for batch in parquet.iter_batches(batch_size=64,columns=['image','label']):
+              selected=sorted(x-offset for x in chosen if offset<=x<offset+batch.num_rows)
+              for k in selected:
+                  rec=batch.slice(k,1).to_pylist()[0]
+                  truth=names[rec['label']]
+                  result={'index':offset+k,'truth':truth}
+                  try:
+                      raw=rec['image']['bytes']
+                      assert raw and len(raw)<20000000
+                      result['image_sha256']=hashlib.sha256(raw).hexdigest()
+                      with Image.open(io.BytesIO(raw)) as im:
+                          assert im.width*im.height<20000000
+                          rgb=ImageOps.exif_transpose(im).convert('RGB').resize((224,224),Image.Resampling.BICUBIC)
+                          arr=np.asarray(rgb,dtype=np.float32)*pre['rescale_factor']
+                      inp=np.ascontiguousarray(((arr-mean)/std).transpose(2,0,1)[None],dtype=np.float32)
+                      t=time.perf_counter()
+                      logits=session.run([output_name],{input_name:inp})[0].reshape(-1)
+                      assert logits.shape==(101,) and np.isfinite(logits).all()
+                      prob=np.exp(logits-logits.max());prob/=prob.sum()
+                      order=np.argsort(-prob)[:3]
+                      result.update(top3=[cfg['id2label'][str(int(x))] for x in order],score=float(prob[order[0]]),latency_ms=1000*(time.perf_counter()-t))
+                  except Exception as e:
+                      result['error']=type(e).__name__
+                  results.append(result)
+                  print('PREDICTION',json.dumps(result),flush=True)
+              offset+=batch.num_rows
+              if len(results)==len(chosen): break
+          assert len(results)==48
+          success=[r for r in results if 'top3' in r]
+          report={'count':len(results),'successful_inferences':len(success),'top1':sum(r['top3'][0]==r['truth'] for r in success)/48,'top3':sum(r['truth'] in r['top3'] for r in success)/48,'distinct_truths':len(set(r['truth'] for r in results)),'median_latency_ms':float(np.median([r['latency_ms'] for r in success])) if success else None,'scope':'research-only, one validation shard, no mobile or exhaustive ingredient claims'}
+          print('PILOT_RESULT',json.dumps(report),flush=True)
+          assert success, 'No successful real inference'
+          PY
