@@ -1,0 +1,93 @@
+name: Food ingredient segmentation CPU pilot
+on:
+  push:
+    branches: [research/food-photo-cpu-pilot-20261201]
+    paths: ['.github/workflows/food-ingredient-cpu-pilot.yml']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install CPU research dependencies
+        run: |
+          python -m pip install --disable-pip-version-check torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --disable-pip-version-check segmentation-models-pytorch==0.5.0 numpy==2.2.6 pillow==11.3.0 pyarrow==20.0.0 huggingface-hub==0.33.4
+      - name: Test real multi-ingredient recognition
+        env:
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          OMP_NUM_THREADS: '2'
+        run: |
+          python - <<'PY'
+          import hashlib, io, json, random, time
+          import numpy as np
+          import pyarrow.parquet as pq
+          import torch
+          import segmentation_models_pytorch as smp
+          from PIL import Image, ImageOps
+          from huggingface_hub import HfApi, hf_hub_download
+          torch.set_num_threads(2)
+          api=HfApi()
+          repo='mawiie/food-segmentation-mobilenet'
+          info=api.model_info(repo,files_metadata=True)
+          file=next(f for f in info.siblings if f.rfilename=='best_model.pth')
+          expected=file.lfs.sha256
+          assert expected and info.sha
+          weights=hf_hub_download(repo,'best_model.pth',revision=info.sha)
+          with open(weights,'rb') as f: assert hashlib.file_digest(f,'sha256').hexdigest()==expected
+          model=smp.DeepLabV3Plus(encoder_name='mobilenet_v2',encoder_weights=None,in_channels=3,classes=104)
+          model.load_state_dict(torch.load(weights,map_location='cpu',weights_only=True),strict=True)
+          model.eval()
+          source='EduardoPacheco/FoodSeg103'
+          data_info=api.dataset_info(source,files_metadata=True)
+          shards=[f.rfilename for f in data_info.siblings if f.rfilename.startswith('data/validation-') and f.rfilename.endswith('.parquet')]
+          assert len(shards)==1 and data_info.sha
+          path=hf_hub_download(source,shards[0],repo_type='dataset',revision=data_info.sha)
+          par=pq.ParquetFile(path)
+          chosen=set(random.Random(20261201).sample(range(par.metadata.num_rows),64))
+          print('PILOT_MANIFEST',json.dumps({'model':repo,'revision':info.sha,'sha256':expected,'dataset':source,'dataset_revision':data_info.sha,'shard':shards[0],'indices':sorted(chosen),'scope':'research only; no source images or weights published'}),flush=True)
+          mat=np.zeros((104,104),dtype=np.int64)
+          tp=np.zeros(104,dtype=np.int64); fp=tp.copy(); fn=tp.copy()
+          good=0; done=0; exact=0; lat=[]
+          offset=0
+          mean=np.array([.485,.456,.406],dtype=np.float32); std=np.array([.229,.224,.225],dtype=np.float32)
+          for batch in par.iter_batches(batch_size=16,columns=['image','label','id']):
+              selected=sorted(x-offset for x in chosen if offset<=x<offset+batch.num_rows)
+              for k in selected:
+                  rec=batch.slice(k,1).to_pylist()[0]; done+=1
+                  image_bytes=rec['image']['bytes']; label_bytes=rec['label']['bytes']
+                  with Image.open(io.BytesIO(label_bytes)) as im:
+                      truth=np.asarray(im).copy()
+                  assert truth.ndim==2 and np.isin(truth,np.r_[np.arange(104),255]).all()
+                  valid=truth<104
+                  actual=set(int(v) for v in np.unique(truth[valid]) if v!=0)
+                  pred=np.zeros_like(truth,dtype=np.uint8)
+                  error=None
+                  try:
+                      with Image.open(io.BytesIO(image_bytes)) as im:
+                          assert im.width*im.height<20000000
+                          rgb=ImageOps.exif_transpose(im).convert('RGB').resize((512,512),Image.Resampling.BILINEAR)
+                          x=(np.asarray(rgb,dtype=np.float32)/255-mean)/std
+                      t=time.perf_counter()
+                      with torch.inference_mode(): logits=model(torch.from_numpy(x.transpose(2,0,1).copy())[None])[0]
+                      assert logits.shape[0]==104 and torch.isfinite(logits).all()
+                      pred=np.asarray(Image.fromarray(logits.argmax(dim=0).numpy().astype('uint8')).resize((truth.shape[1],truth.shape[0]),Image.Resampling.NEAREST))
+                      lat.append(1000*(time.perf_counter()-t)); good+=1
+                  except Exception as e: error=type(e).__name__
+                  guessed=set(int(v) for v in np.unique(pred[valid]) if v!=0 and (pred[valid]==v).mean()>=.005)
+                  mat+=np.bincount(104*truth[valid].astype(np.int64)+pred[valid].astype(np.int64),minlength=104*104).reshape(104,104)
+                  for v in guessed&actual: tp[v]+=1
+                  for v in guessed-actual: fp[v]+=1
+                  for v in actual-guessed: fn[v]+=1
+                  exact+=int(guessed==actual and error is None)
+                  print('PREDICTION',json.dumps({'id':int(rec['id']),'row':offset+k,'image_sha256':hashlib.sha256(image_bytes).hexdigest(),'mask_sha256':hashlib.sha256(label_bytes).hexdigest(),'actual_ids':sorted(actual),'predicted_ids':sorted(guessed),'error':error}),flush=True)
+              offset+=batch.num_rows
+              if done==len(chosen): break
+          assert done==64 and good>0
+          inter=mat.diagonal(); union=mat.sum(axis=0)+mat.sum(axis=1)-inter
+          use=np.flatnonzero(union[1:]>0)+1
+          denom=2*tp+fp+fn; support=np.flatnonzero((tp+fn)[1:]>0)+1
+          report={'count':done,'successful_inferences':good,'foreground_miou_union_present':float(np.mean(inter[use]/union[use])),'miou_classes':len(use),'macro_f1_truth_present':float(np.mean(2*tp[support]/denom[support])),'macro_classes':len(support),'micro_f1':float(2*tp[1:].sum()/denom[1:].sum()),'micro_recall':float(tp[1:].sum()/(tp[1:]+fn[1:]).sum()),'exact_set_accuracy':exact/done,'median_latency_ms':float(np.median(lat)),'min_predicted_area_fraction':.005,'scope':'64 held-out images, no ground-truth labels supplied to model; not production or mobile validation'}
+          print('PILOT_RESULT',json.dumps(report),flush=True)
+          PY
