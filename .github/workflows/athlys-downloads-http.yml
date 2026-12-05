@@ -16,6 +16,14 @@ jobs:
         run: |
           set -eu
           node --input-type=module <<'JS'
+          // Capture only publicly served HTML, no cookies, credentials or private sources.
+          try{
+            const r=await fetch("https://athlys-vitrine.vercel.app/",{signal:AbortSignal.timeout(20000),headers:{"user-agent":"Mozilla/5.0 Athlys-Distribution-QA"}});
+            const data=Buffer.from(await r.arrayBuffer());
+            const h=data.toString("utf8");
+            console.log(JSON.stringify({name:"vitrine-home",status:r.status,bytes:data.length,title:h.match(/<title[^>]*>([^<]{0,180})<\/title>/i)?.[1]||null,links:[...h.matchAll(/<a\b[^>]*href=(?:"([^"]+)"|'([^']+)')[^>]*>([\s\S]{0,200}?)<\/a>/gi)].slice(0,40).map(m=>({href:m[1]||m[2],text:m[3].replace(/<[^>]*>/g,"").trim()})),assets:[...h.matchAll(/(?:src|href)=(?:"([^"]+)"|'([^']+)')/gi)].map(m=>m[1]||m[2]).filter(u=>/^\/[^/]/.test(u)).slice(0,60)}));
+            if(r.ok&&data.length<=500000){const b64=data.toString("base64");for(let i=0;i<b64.length;i+=4096)console.log("ATHLYS_PUBLIC_HOME_CHUNK "+String(i/4096).padStart(4,"0")+" "+b64.slice(i,i+4096));}
+          }catch{console.log(JSON.stringify({name:"vitrine-home",error:"network unavailable"}))}
           const endpoints=[
             ["vitrine","https://athlys-vitrine.vercel.app/telecharger.html"],
             ["seo","https://ixccwxonchzzjdjeajzw.supabase.co/functions/v1/athlys-seo-html?path=%2Ftelecharger.html"],
