@@ -1,0 +1,30 @@
+name: Athlys RC3 — private source and build credential preflight
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/athlys-rc3-access-preflight.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source-access:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check access to current canonical private repository
+        env:
+          GH_TOKEN: ${{ secrets.ATHLYS_READ_TOKEN }}
+        run: |
+          set -eu
+          test -n "$GH_TOKEN" || { echo "::error::Private source read credential missing"; exit 1; }
+          test "$(gh api repos/heat936/Athlys2 --jq '.private' 2>/dev/null)" = true || { echo "::error::Credential cannot read canonical private source"; exit 1; }
+          test "$(gh api repos/heat936/Athlys2/commits/3b3d175558d05f821a2cd6387797179fa0106f53 --jq '.sha' 2>/dev/null)" = "3b3d175558d05f821a2cd6387797179fa0106f53" || { echo "::error::Credential cannot read exact release revision"; exit 1; }
+          echo "PASS: canonical repository and exact release revision accessible."
+      - name: Check optional private binary destination
+        env:
+          GH_TOKEN: ${{ secrets.ATHLYS_PRIVATE_UPLOAD_TOKEN }}
+        run: |
+          set -eu
+          test -n "$GH_TOKEN" || { echo "::error::Private release upload credential missing"; exit 1; }
+          test "$(gh api repos/heat936/Athlys2 --jq '.private' 2>/dev/null)" = true || { echo "::error::Credential cannot access private destination"; exit 1; }
+          echo "PASS: private destination readable; upload permission not yet proven."
