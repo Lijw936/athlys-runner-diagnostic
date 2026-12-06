@@ -33,7 +33,7 @@ jobs:
       - name: Checkout private Athlys source
         uses: actions/checkout@v4
         with:
-          repository: Lijw936/Athlys2
+          repository: heat936/Athlys2
           ref: ${{ github.event.inputs.source_ref || 'main' }}
           token: ${{ secrets.ATHLYS_READ_TOKEN }}
           persist-credentials: false
@@ -140,7 +140,7 @@ jobs:
           fi
           node --input-type=module <<'NODE'
           const response = await fetch(
-            `https://api.github.com/repos/Lijw936/Athlys2/statuses/${process.env.ATHLYS_SOURCE_SHA}`,
+            `https://api.github.com/repos/heat936/Athlys2/statuses/${process.env.ATHLYS_SOURCE_SHA}`,
             {
               method: 'POST',
               headers: {
